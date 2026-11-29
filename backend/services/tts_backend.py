@@ -2949,7 +2949,37 @@ class MLXAudioBackend(TTSBackend):
         return "voicedesign" in (self._model_id or "").lower()
 
     def generate(self, text: str, **kw) -> torch.Tensor:
-        import numpy as np
+        kwargs = self._generate_kwargs(text, **kw)
+        self._seed(kw.get("seed"))
+        return self._waveform(self._model.generate(**kwargs))
+
+    def generate_takes(self, text: str, seeds, **kw) -> list:
+        """Each seed's take of `text`, as `generate` with that seed gives it: VoxCPM2 cloning a
+        clip makes them all in one batch (services.voxcpm2_takes), any other model or mode one
+        seed at a time."""
+        from services import voxcpm2_takes
+
+        kwargs = self._generate_kwargs(text, **kw)
+        if voxcpm2_takes.batches(self._model, kwargs):
+            return [self._waveform([take])
+                    for take in voxcpm2_takes.takes(self._model, seeds, **kwargs)]
+        made = []
+        for seed in seeds:
+            self._seed(seed)
+            made.append(self._waveform(self._model.generate(**kwargs)))
+        return made
+
+    @staticmethod
+    def _seed(seed):
+        # mlx samples from its own RNG, which torch.manual_seed never touches,
+        # so a new seed would otherwise give the same take (#3413).
+        if seed is not None:
+            import mlx.core as mx
+
+            mx.random.seed(int(seed))
+
+    def _generate_kwargs(self, text: str, **kw) -> dict:
+        """The keywords the model's generate takes for `text` and the request's `kw`."""
         self._ensure_loaded()
 
         voice     = kw.get("voice")
@@ -3034,14 +3064,6 @@ class MLXAudioBackend(TTSBackend):
                 elif code is not None:
                     kwargs["lang_code"] = code
 
-        # mlx samples from its own RNG, which torch.manual_seed never touches,
-        # so a new seed would otherwise give the same take (#3413).
-        seed = kw.get("seed")
-        if seed is not None:
-            import mlx.core as mx
-
-            mx.random.seed(int(seed))
-
         # Filter only keywords the signature proves unsupported. A TypeError
         # from generation (including iterator consumption) is a model failure,
         # not a reason to rerun synthesis without the requested voice context.
@@ -3059,6 +3081,12 @@ class MLXAudioBackend(TTSBackend):
                         inspect.Parameter.KEYWORD_ONLY,
                     )
                 }
+        return kwargs
+
+    def _waveform(self, results) -> torch.Tensor:
+        """The mono waveform of mlx-audio's results (pieces with their audio and rate), every
+        piece at the engine's rate."""
+        import numpy as np
 
         def collect(results):
             groups = []
@@ -3089,7 +3117,7 @@ class MLXAudioBackend(TTSBackend):
             flush()
             return groups
 
-        pieces = collect(generate(**kwargs))
+        pieces = collect(results)
 
         if not pieces:
             raise RuntimeError(f"mlx-audio ({self._model_id}) produced no audio")
