@@ -3738,6 +3738,25 @@ class MLXAudioBackend(TTSBackend):
                     yield torch.from_numpy(audio).reshape(1, -1)
 
     def _generate_results(self, text: str, *, streaming=False, **kw):
+        with self._generating():
+            yield from self._generate_results_unlocked(text, streaming=streaming, **kw)
+
+    def generate_takes(self, text: str, seeds, **kw) -> list:
+        """Each seed's take of `text`, as `generate` with that seed gives it: VoxCPM2 cloning a
+        clip makes them all in one batch (services.voxcpm2_takes), any other model or mode one
+        seed at a time."""
+        from services import voxcpm2_takes
+
+        with self._generating():
+            kwargs = self._generate_kwargs(text, **kw)
+            if voxcpm2_takes.batches(self._model, kwargs):
+                return [self._waveform([take])
+                        for take in voxcpm2_takes.takes(self._model, seeds, **kwargs)]
+        return [self.generate(text, **{**kw, "seed": seed}) for seed in seeds]
+
+    @contextmanager
+    def _generating(self):
+        """The model held for one generation; a second meanwhile is refused as busy."""
         # setdefault: instances built without __init__ (tests, subclasses) still get a lock.
         lock = self.__dict__.setdefault("_generation_lock", threading.Lock())
         if not lock.acquire(blocking=False):
@@ -3745,11 +3764,25 @@ class MLXAudioBackend(TTSBackend):
 
             raise GpuPoolBusyError("MLX-Audio is already generating speech.", retry_after=1)
         try:
-            yield from self._generate_results_unlocked(text, streaming=streaming, **kw)
+            yield
         finally:
             lock.release()
 
     def _generate_results_unlocked(self, text: str, *, streaming=False, **kw):
+        kwargs = self._generate_kwargs(text, **kw)
+        # mlx samples from its own RNG, which torch.manual_seed never touches,
+        # so a new seed would otherwise give the same take (#3413).
+        seed = kw.get("seed")
+        if seed is not None:
+            import mlx.core as mx
+
+            mx.random.seed(int(seed))
+        if streaming:
+            kwargs.update(stream=True, streaming_interval=0.48)
+        yield from self._model.generate(**kwargs)
+
+    def _generate_kwargs(self, text: str, **kw) -> dict:
+        """The keywords the model's generate takes for `text` and the request's `kw`."""
         self._ensure_loaded()
 
         voice     = kw.get("voice")
@@ -3867,14 +3900,6 @@ class MLXAudioBackend(TTSBackend):
             # phonemizing Portuguese text as American English.
             kwargs["lang_code"] = voice[0]
 
-        # mlx samples from its own RNG, which torch.manual_seed never touches,
-        # so a new seed would otherwise give the same take (#3413).
-        seed = kw.get("seed")
-        if seed is not None:
-            import mlx.core as mx
-
-            mx.random.seed(int(seed))
-
         # Filter only keywords the signature proves unsupported. A TypeError
         # from generation (including iterator consumption) is a model failure,
         # not a reason to rerun synthesis without the requested voice context.
@@ -3892,12 +3917,17 @@ class MLXAudioBackend(TTSBackend):
                         inspect.Parameter.KEYWORD_ONLY,
                     )
                 }
-
-        if streaming:
-            kwargs.update(stream=True, streaming_interval=0.48)
-        yield from generate(**kwargs)
+        return kwargs
 
     def generate(self, text: str, **kw) -> torch.Tensor:
+        from contextlib import closing
+
+        with closing(self._generate_results(text, **kw)) as results:
+            return self._waveform(results)
+
+    def _waveform(self, results) -> torch.Tensor:
+        """The mono waveform of mlx-audio's results (pieces with their audio and rate), every
+        piece at the engine's rate."""
         import numpy as np
 
         def collect(results):
@@ -3929,10 +3959,7 @@ class MLXAudioBackend(TTSBackend):
             flush()
             return groups
 
-        from contextlib import closing
-
-        with closing(self._generate_results(text, **kw)) as results:
-            pieces = collect(results)
+        pieces = collect(results)
 
         if not pieces:
             raise RuntimeError(f"mlx-audio ({self._model_id}) produced no audio")

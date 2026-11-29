@@ -8,7 +8,9 @@ import random
 import asyncio
 import tempfile
 import contextlib
+import io
 import logging
+import zipfile
 from collections import Counter, OrderedDict
 import weakref
 
@@ -1631,6 +1633,58 @@ def _run_inference(
         _oom_friendly_reraise(e)
 
 
+MOST_SEEDS = 32  # takes one /generate request may ask for
+
+
+def _parse_seeds(seeds: str) -> list[int]:
+    """The `seeds` form field ("7,8,9") as distinct whole numbers, at most MOST_SEEDS; else a 400."""
+    try:
+        parsed = [int(seed) for seed in seeds.split(",")]
+    except ValueError:
+        parsed = []
+    if not parsed or len(set(parsed)) != len(parsed) or len(parsed) > MOST_SEEDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"seeds must be up to {MOST_SEEDS} distinct whole numbers, comma-separated "
+                   f"(as 7,8,9); got {seeds!r}",
+        )
+    return parsed
+
+
+def _takes_in_one_call(backend, text: str, joins, effect_preset, duration, max_chunk_chars) -> bool:
+    """Whether several seeds' takes of `text` are made in one ``generate_takes`` call: the
+    engine makes takes and takes a seed, and the text is one chunk rendered whole (chunked
+    text, or text with pauses, gaps or tags, is rendered piece by piece, one seed at a time)."""
+    if backend is None or not hasattr(backend, "generate_takes") or not _backend_supports_seed(backend):
+        return False
+    from services.chunked_tts import DEFAULT_MAX_CHUNK_CHARS, split_text_into_chunks
+
+    most = DEFAULT_MAX_CHUNK_CHARS if max_chunk_chars is None else max_chunk_chars
+    _, by_spans, _ = _plan_generate(text, joins, effect_preset, duration, most)
+    return not by_spans and len(split_text_into_chunks(text, most)) == 1
+
+
+def _takes_zip(takes: list) -> bytes:
+    """The takes, each (seed, WAV bytes), as an uncompressed zip of "<seed>.wav" files."""
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zipped:
+        for seed, wav_bytes in takes:
+            zipped.writestr(f"{seed}.wav", wav_bytes)
+    return archive.getvalue()
+
+
+def _note_dropped_text(headers: dict, dropped: list) -> None:
+    """#1330: a WAV or zip body has no room for it, so the headers say which text rendered to
+    nothing: how many chunks (always exact), then as much of the lost text as a header holds."""
+    if not dropped:
+        return
+    from services.engine_routing import header_safe_reason
+    headers["X-OmniVoice-Dropped-Chunks"] = str(len(dropped))
+    lost = header_safe_reason(" | ".join(text for text in dropped if text))
+    if lost:
+        headers["X-OmniVoice-Dropped-Text"] = lost
+
+
 def _backend_supports_seed(backend) -> bool:
     """Whether this adapter accepts per-request seed controls."""
     from services.tts_backend import backend_accepts_seed
@@ -1645,9 +1699,13 @@ def _run_backend_inference(
     max_chunk_chars=None, crossfade_ms=None, *, t_shift=None,
     layer_penalty_factor=None, position_temperature=None,
     class_temperature=None, dropped_sink=None, preset_voice=None,
-    emotion_kwargs=None, joins=None, review=None, blend_kwargs=None,
+    emotion_kwargs=None, joins=None, review=None, blend_kwargs=None, seeds=None,
 ):
     """Engine-aware twin of :func:`_run_inference` (issue #312).
+
+    With ``seeds`` (only for text :func:`_takes_in_one_call` passes), every
+    seed's take is made in one ``backend.generate_takes`` call and finished
+    alike: a list of takes, in the seeds' order.
 
     Runs the request through a pluggable ``TTSBackend`` adapter instead of the
     VoiceStudio model directly. A crash-isolated OmniVoice proxy advertises
@@ -1701,14 +1759,15 @@ def _run_backend_inference(
         segments, has_pause, trim_spans = _plan_generate(
             text, joins, effect_preset, duration, _max_chars)
 
+        voice_is_fixed = bool(
+            ref_audio_path or preset_voice or blend_kwargs or speaks_in_default_voice(backend))
+
         def render(chunk, length, pace=speed):
             def generate(seed):
                 params = {**gen_kwargs, **seed_engine_call(seed, backend), "speed": pace}
                 return trace_call("synthesis", backend.generate, chunk, duration=length, **params)
 
-            attempt = recovering_generate(
-                generate, used_seed, voice_is_fixed=bool(
-                    ref_audio_path or preset_voice or blend_kwargs or speaks_in_default_voice(backend)))
+            attempt = recovering_generate(generate, used_seed, voice_is_fixed=voice_is_fixed)
             if review is None:
                 return attempt(used_seed)
             return review.render(chunk, sr, None if blend_kwargs else ref_audio_path, used_seed, pace, attempt)
@@ -1733,6 +1792,27 @@ def _run_backend_inference(
                 audio_out = concatenate_audio_chunks(parts, sr, _xfade_ms,
                                                      texts=text_chunks,
                                                      sink=dropped_sink)
+            elif seeds is not None:
+                takes = dict(zip(seeds, trace_call(
+                    "synthesis", backend.generate_takes, text, seeds,
+                    duration=duration, **gen_kwargs)))
+
+                def take_of(seed):
+                    if seed not in takes:  # an empty take's retry, with the next seed
+                        takes[seed] = trace_call(
+                            "synthesis", backend.generate, text, duration=duration,
+                            **{**gen_kwargs, **seed_engine_call(seed, backend)})
+                    return takes[seed]
+
+                return [
+                    _apply_effect_chain(
+                        recovering_generate(take_of, seed, voice_is_fixed=voice_is_fixed)(seed),
+                        sr, effect_preset,
+                        skip_mastering=getattr(backend, "applies_own_mastering", False),
+                        trim_edges=_wants_edge_trim(effect_preset, duration),
+                    )
+                    for seed in seeds
+                ]
             else:
                 audio_out = render(text, duration)
 
@@ -2215,6 +2295,11 @@ async def generate_speech(
     blend_profile_id: Optional[str] = Form(None, max_length=128),
     blend_weight: Optional[float] = Form(None, gt=0, lt=1),
     seed: Optional[int] = Form(None),
+    # Several takes of the line, one per seed ("7,8,9"), in one request: the
+    # answer is a zip of "<seed>.wav" takes, each finished as a request with
+    # that seed alone finishes it. Engines that make takes together
+    # (generate_takes: mlx-audio's VoxCPM2) make them in one call.
+    seeds: Optional[str] = Form(None),
     effect_preset: str = Form("broadcast"),
     wav_bits: Literal["16", "24", "32"] = Form("16"),
     engine: Optional[str] = Form(None),
@@ -2273,6 +2358,21 @@ async def generate_speech(
         plan_spans(text, joins)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    take_seeds = None
+    if seeds is not None:
+        take_seeds = _parse_seeds(seeds)
+        if stream:
+            raise HTTPException(
+                status_code=400,
+                detail="seeds can't be streamed: ask for several takes without stream",
+            )
+        if verify_speech is True:
+            raise HTTPException(
+                status_code=400,
+                detail="seeds can't be sent with verify_speech, which picks the take itself",
+            )
+        seed = take_seeds[0]
 
     # ── Engine resolution (issue #312) ──────────────────────────────────────
     # The request runs on the engine selected in Settings (POST /engines/select,
@@ -3186,34 +3286,46 @@ async def generate_speech(
         # lands in run_on_gpu_pool_guarded, so the #730 bound + pool reset
         # that keeps a wedged generate from bricking the backend is
         # unchanged.
-        if _backend is not None:
-            _local_render = functools.partial(
-                _run_backend_inference,
-                _backend, text, language, ref_audio_path, ref_text, instruct,
-                duration, num_step, guidance_scale, speed, denoise,
-                postprocess_output, used_seed, effect_preset,
-                max_chunk_chars, crossfade_ms, t_shift=t_shift,
-                layer_penalty_factor=layer_penalty_factor,
-                position_temperature=position_temperature,
-                class_temperature=class_temperature,
-                dropped_sink=_dropped_text,
-                preset_voice=preset_voice,
-                emotion_kwargs=emotion_kwargs,
-                **({"blend_kwargs": blend_kwargs} if blend_kwargs else {}),
-                joins=joins, **({"review": review} if review else {}),
-            )
-        else:
-            _local_render = functools.partial(
+        def _render_for(render_seed, **more):
+            if _backend is not None:
+                return functools.partial(
+                    _run_backend_inference,
+                    _backend, text, language, ref_audio_path, ref_text, instruct,
+                    duration, num_step, guidance_scale, speed, denoise,
+                    postprocess_output, render_seed, effect_preset,
+                    max_chunk_chars, crossfade_ms, t_shift=t_shift,
+                    layer_penalty_factor=layer_penalty_factor,
+                    position_temperature=position_temperature,
+                    class_temperature=class_temperature,
+                    dropped_sink=_dropped_text,
+                    preset_voice=preset_voice,
+                    emotion_kwargs=emotion_kwargs,
+                    **({"blend_kwargs": blend_kwargs} if blend_kwargs else {}),
+                    joins=joins, **({"review": review} if review else {}),
+                    **more,
+                )
+            return functools.partial(
                 _run_inference,
                 _model, text, language, ref_audio_path, ref_text, instruct, duration,
                 num_step, guidance_scale, speed, t_shift, denoise,
                 postprocess_output, layer_penalty_factor, position_temperature,
-                class_temperature, used_seed, effect_preset,
+                class_temperature, render_seed, effect_preset,
                 max_chunk_chars, crossfade_ms, dropped_sink=_dropped_text,
                 joins=joins, **({"review": review} if review else {}),
             )
+
+        if take_seeds is None:
+            _local_render = _render_for(used_seed)
+        elif _takes_in_one_call(
+                _backend, text, joins, effect_preset, duration, max_chunk_chars):
+            _local_render = _render_for(used_seed, seeds=take_seeds)
+        else:
+            _seed_renders = [_render_for(take_seed) for take_seed in take_seeds]
+
+            def _local_render():
+                return [render() for render in _seed_renders]
         # Only the render stops when the client leaves. A finished one is saved.
-        audio_tensor = await run_while_connected(request, _run_with_reference_lease(
+        rendered = await run_while_connected(request, _run_with_reference_lease(
             ref_lease,
                 lambda release: gpu_gateway.run(
                 local=gpu_gateway.LocalCall(
@@ -3226,7 +3338,7 @@ async def generate_speech(
                         hardware_family=_routing_hardware_family,
                         vram_gb=_routing_vram_gb,
                         verify_speech=review is not None,
-                    ),
+                    ) * len(take_seeds or [used_seed]),
                     min_vram_gb=_engine_min_vram_gb,
                     on_abandon=release,
                     ),
@@ -3238,10 +3350,34 @@ async def generate_speech(
         # their real rate only once weights are up.
         sample_rate = (_backend.sample_rate if _backend is not None
                        else _model.sampling_rate)
+        if take_seeds is not None:
+            # Each take finished as a request with its seed alone finishes it.
+            _wavs, _ids = [], []
+            for take_seed, take in zip(take_seeds, rendered):
+                _, _take_meta = await _finalize_generation(
+                    take, sample_rate, text=history_text, history_mode=history_mode,
+                    ref_audio_path=ref_audio_path, language=language, instruct=instruct,
+                    resolved_profile_id=resolved_profile_id, used_seed=take_seed,
+                    start_time=start_time, already_marked=False, wav_bits=int(wav_bits),
+                    include_wav_bytes=True, design_recipe=stored_design_recipe,
+                    engine_id=engine_id,
+                )
+                _wavs.append((take_seed, _take_meta["_wav_bytes"]))
+                _ids.append(_take_meta["id"])
+            zipped = _takes_zip(_wavs)
+            _takes_headers = {
+                "X-Seeds": ",".join(map(str, take_seeds)),
+                "X-Audio-Ids": ",".join(_ids),
+                "X-Gen-Time": str(round(time.time() - start_time, 2)),
+                "Content-Length": str(len(zipped)),
+            }
+            _note_dropped_text(_takes_headers, _dropped_text)
+            _apply_routing_headers(_takes_headers, _routing_notice)
+            return Response(zipped, media_type="application/zip", headers=_takes_headers)
         # Watermark → save → history → prune → emit, shared with the streaming
         # path (see _finalize_generation) so both flows produce identical takes.
         audio_tensor, _meta = await _finalize_generation(
-            audio_tensor, sample_rate, text=history_text, history_mode=history_mode,
+            rendered, sample_rate, text=history_text, history_mode=history_mode,
             ref_audio_path=ref_audio_path, language=language, instruct=instruct,
             resolved_profile_id=resolved_profile_id, used_seed=used_seed,
             start_time=start_time, already_marked=False, wav_bits=int(wav_bits), include_wav_bytes=True,
@@ -3273,12 +3409,7 @@ async def generate_speech(
         # #1330: the body is a WAV, so the header channel carries the notice
         # that some of the text produced no audio. Count first (always exact),
         # then as much of the lost text as a header can safely hold.
-        if _dropped_text:
-            from services.engine_routing import header_safe_reason
-            _resp_headers["X-OmniVoice-Dropped-Chunks"] = str(len(_dropped_text))
-            _lost = header_safe_reason(" | ".join(t for t in _dropped_text if t))
-            if _lost:
-                _resp_headers["X-OmniVoice-Dropped-Text"] = _lost
+        _note_dropped_text(_resp_headers, _dropped_text)
         # Routing notice (#21): cpu_fallback, accelerated-with-caveat, or the
         # machine this render ran on. The WAV body is binary so the header
         # channel is the carrier.
